@@ -1870,9 +1870,9 @@ public:
         callBlock->getExit()->insertBefore(TR::TreeTop::create(comp, storeSuccessNode));
 
         // 1. Fastpath: castClassCache Check
-        // Skipped if toClass is known to be abstract (as the Z codegen does) or a known normal class. VM_VMHelpers::
-        // inlineCheckCast only caches successful casts to interfaces and arrays, since a cast to a same or superclass
-        // is not cached, and failed casts are cached with the low bit set, so the cache can never equal such a toClass.
+        // Skipped if toClass is known to be abstract, as the Z codegen does. Note that VM_VMHelpers::inlineCheckCast
+        // only caches successful casts to interfaces and arrays, so for a known normal class only a cached failure
+        // can hit.
         //
         // The cache holds either toClass (cached success) or toClass | 1 (cached failure), as in
         // VM_VMHelpers::inlineCheckCast. toClass is aligned, so (cache ^ toClass) is:
@@ -1949,9 +1949,8 @@ public:
 
         // 4. Fast-Fail: Depth Check (fromDepth <= toDepth)
         // Since toClass is a normal class, if fromDepth <= toDepth, fromClass CANNOT be a subclass of toClass.
-        // The depth is the low 16 bits of classDepthAndFlags (a UDATA). Load the full-width field and mask it; this is
-        // endian-independent, unlike a narrow load which would need an offset of classDepthAndFlags + 6 on 64-bit
-        // big-endian.
+        // The depth is the low 16 bits of classDepthAndFlags (a UDATA). It is loaded with a zero-extending halfword
+        // load (loadClassDepth) rather than loading the whole field and masking it.
         // Not needed when toDepth is a compile-time constant smaller than the minimum superclass array size, as in the
         // Z codegen (eliminateSuperClassArraySizeCheck). Every superclass array has at least that many slots, so it can
         // be indexed by toDepth without checking fromDepth, and slots past fromClass's depth never hold toClass.
@@ -1962,10 +1961,8 @@ public:
         // toClassNode.
         TR::Node *toDepth = NULL;
         if (!eliminateSuperclassArraySizeCheck) {
-            TR::Node *fromDepth = comp->fej9()->testAreSomeClassDepthAndFlagsSet(fromClassNode, J9AccClassDepthMask);
-            toDepth = toIsNormalClass
-                ? TR::Node::iconst(toClassDepth)
-                : comp->fej9()->testAreSomeClassDepthAndFlagsSet(toClassNode, J9AccClassDepthMask);
+            TR::Node *fromDepth = comp->fej9()->loadClassDepth(fromClassNode);
+            toDepth = toIsNormalClass ? TR::Node::iconst(toClassDepth) : comp->fej9()->loadClassDepth(toClassNode);
 
             TR::Block *depthFailBlock = getFailBlock();
             auto *ifDepthFailNode = TR::Node::createif(TR::ificmple, fromDepth, toDepth, depthFailBlock->getEntry());

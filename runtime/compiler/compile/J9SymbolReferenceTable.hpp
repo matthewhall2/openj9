@@ -267,6 +267,7 @@ public:
     TR::SymbolReference *findOrCreateInstanceDescriptionSymbolRef();
     TR::SymbolReference *findOrCreateDescriptionWordFromPtrSymbolRef();
     TR::SymbolReference *findOrCreateClassFlagsSymbolRef();
+    TR::SymbolReference *findOrCreateClassDepthSymbolRef();
     TR::SymbolReference *findOrCreateClassDepthAndFlagsSymbolRef();
     TR::SymbolReference *findOrCreateClassModifersSymbolRef();
     TR::SymbolReference *findOrCreateCastClassCacheSymbolSymbolRef();

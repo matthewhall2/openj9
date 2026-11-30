@@ -1602,6 +1602,13 @@ public:
      */
     TR::Node *loadClassDepthAndFlags(TR::Node *j9ClassRefNode);
 
+    /**
+     * \brief Generate IL to load the class depth (the low 16 bits of the \c classDepthAndFlags field)
+     *        of the specified \ref J9Class as a zero-extended int, using a halfword load.
+     * \param j9ClassRefNode A node representing a reference to a \ref J9Class
+     */
+    TR::Node *loadClassDepth(TR::Node *j9ClassRefNode);
+
     TR::Node *loadClassModifiers(TR::Node *j9ROMClassNode);
 
     TR::Node *loadCastClassCache(TR::Node *j9ClassRefNode);

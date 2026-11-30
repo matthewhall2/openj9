@@ -2837,6 +2837,18 @@ TR::Node *TR_J9VMBase::loadClassDepthAndFlags(TR::Node *j9ClassRefNode)
     return classFlagsNode;
 }
 
+TR::Node *TR_J9VMBase::loadClassDepth(TR::Node *j9ClassRefNode)
+{
+    TR::SymbolReference *classDepthSymRef = TR::comp()->getSymRefTab()->findOrCreateClassDepthSymbolRef();
+
+    // The halfword is loaded zero-extended, so the following su2i does not need to extend it again.
+    TR::Node *depthNode = TR::Node::createWithSymRef(TR::sloadi, 1, 1, j9ClassRefNode, classDepthSymRef);
+    depthNode->setZeroExtendTo32BitAtSource(true);
+    TR::Node *depthAsInt = TR::Node::create(TR::su2i, 1, depthNode);
+    depthAsInt->setUnneededConversion(true);
+    return depthAsInt;
+}
+
 TR::Node *TR_J9VMBase::loadClassModifiers(TR::Node *j9ROMClassNode)
 {
     // J9ROMClass::modifiers is a U_32 on all platforms

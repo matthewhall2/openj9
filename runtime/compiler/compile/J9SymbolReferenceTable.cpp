@@ -1155,6 +1155,23 @@ TR::SymbolReference *J9::SymbolReferenceTable::findOrCreateClassDepthAndFlagsSym
     return element(isClassDepthAndFlagsSymbol);
 }
 
+TR::SymbolReference *J9::SymbolReferenceTable::findOrCreateClassDepthSymbolRef()
+{
+    if (!element(isClassDepthSymbol)) {
+        TR_J9VMBase *fej9 = (TR_J9VMBase *)(fe());
+        TR::Symbol *sym = TR::Symbol::createShadow(trHeapMemory(), TR::Int16);
+        element(isClassDepthSymbol) = new (trHeapMemory()) TR::SymbolReference(self(), isClassDepthSymbol, sym);
+
+        // The depth is the low 16 bits of the UDATA classDepthAndFlags field. On big-endian targets those are the
+        // last two bytes of the field.
+        uintptr_t offset = fej9->getOffsetOfClassDepthAndFlags();
+        if (self()->comp()->target().cpu.isBigEndian())
+            offset += sizeof(UDATA) - sizeof(uint16_t);
+        element(isClassDepthSymbol)->setOffset(offset);
+    }
+    return element(isClassDepthSymbol);
+}
+
 TR::SymbolReference *J9::SymbolReferenceTable::findOrCreateCastClassCacheSymbolSymbolRef()
 {
     if (!element(isCastClassCacheSymbol)) {
