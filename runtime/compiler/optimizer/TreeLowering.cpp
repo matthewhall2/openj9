@@ -1688,6 +1688,9 @@ public:
 
     void lower(TR::Node * const node, TR::TreeTop * const tt)
     {
+        static bool disabled = feGetEnv("enableIsAssignableFromLowering") == NULL;
+        if (disabled)
+            return;
         TR::Compilation *comp = this->comp();
         OMR::Logger *log = comp->log();
         TR::CFG *cfg = comp->getFlowGraph();

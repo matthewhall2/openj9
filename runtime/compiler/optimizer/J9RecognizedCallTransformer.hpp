@@ -98,6 +98,21 @@ private:
     void process_java_lang_Class_IsAssignableFrom(TR::TreeTop *treetop, TR::Node *node);
 
     /** \brief
+     *     Expands a TR_checkAssignable helper call (produced by process_java_lang_Class_IsAssignableFrom) into
+     *     fast-path IL before register allocation, leaving only a cold call to the helper. Runs in the last
+        *     (post-inlining) run of this pass. Disabled with TR_DisableIsAssignableFromRCT, in which case TreeLowering
+     *     expands the call as before.
+     *
+     *  \param treetop
+     *     The treetop which anchors the TR_checkAssignable call node.
+     *
+     *  \param node
+     *     The icall TR_checkAssignable node, whose children are the J9Class of the argument (fromClass) and of the
+     *     receiver (toClass).
+     */
+    void lowerCheckAssignable(TR::TreeTop *treetop, TR::Node *node);
+
+    /** \brief
      *     Transforms java/lang/Class.cast(Ljava/lang/Object;)Ljava/lang/Object;
      *     into a checkcast node.
      *

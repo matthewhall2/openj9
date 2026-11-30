@@ -92,6 +92,339 @@ void J9::RecognizedCallTransformer::process_java_lang_Class_IsAssignableFrom(TR:
     node->setAndIncChild(0, TR::Node::createWithSymRef(TR::aloadi, 1, 1, fromClass, classFromJavaLangClassSR));
     node->setAndIncChild(1, TR::Node::createWithSymRef(TR::aloadi, 1, 1, toClass, classFromJavaLangClassSR));
 }
+/**
+ * @brief Find the J9Class of an isAssignableFrom class argument if it is known at compile time.
+ *
+ * Recognizes the class node being a `loadaddr` of a resolved class, or the shape produced by
+ * process_java_lang_Class_IsAssignableFrom for a class constant:
+ *
+ *    aloadi <classFromJavaLangClass>
+ *      aloadi <javaLangClassFromClass>
+ *        loadaddr (resolved class)
+ *
+ * @param loadaddrOut if not NULL, set to the `loadaddr` node when the class is known, so that it can be copied to
+ * rematerialize the J9Class in another block
+ * @return the J9Class, or NULL if it is not known at compile time
+ */
+static TR_OpaqueClassBlock *getResolvedClassOfClassNode(TR::Node *classNode, TR::Compilation *comp,
+    TR::Node **loadaddrOut = NULL)
+{
+    TR::SymbolReferenceTable *symRefTab = comp->getSymRefTab();
+    TR::Node *classRef = NULL;
+
+    if (classNode->getOpCodeValue() == TR::loadaddr) {
+        classRef = classNode;
+    } else if (classNode->getOpCodeValue() == TR::aloadi
+        && classNode->getSymbolReference() == symRefTab->findOrCreateClassFromJavaLangClassSymbolRef()) {
+        TR::Node *javaLangClassNode = classNode->getFirstChild();
+        if (javaLangClassNode->getOpCodeValue() == TR::aloadi
+            && javaLangClassNode->getSymbolReference() == symRefTab->findJavaLangClassFromClassSymbolRef()
+            && javaLangClassNode->getFirstChild()->getOpCodeValue() == TR::loadaddr) {
+            classRef = javaLangClassNode->getFirstChild();
+        }
+    }
+
+    if (classRef == NULL)
+        return NULL;
+
+    TR::SymbolReference *symRef = classRef->getSymbolReference();
+    if (symRef == NULL || symRef->isUnresolved() || symRef->getSymbol() == NULL)
+        return NULL;
+
+    TR::StaticSymbol *classSym = symRef->getSymbol()->getStaticSymbol();
+    if (classSym == NULL)
+        return NULL;
+
+    if (loadaddrOut != NULL)
+        *loadaddrOut = classRef;
+    return (TR_OpaqueClassBlock *)classSym->getStaticAddress();
+}
+
+/**
+ * @brief Whether the last run of this pass should expand this TR_checkAssignable call into IL.
+ *
+ * Only done on Z and ARM64. The remaining helper call is retargeted to TR_checkAssignableHelper, so that neither
+ * TreeLowering (which matches TR_checkAssignable) nor the code generator expands it again. x86 and Power are left to
+ * TreeLowering. Disabled with TR_DisableIsAssignableFromLowering (which also disables TreeLowering) or
+ * TR_DisableIsAssignableFromRCT.
+ */
+static bool shouldLowerCheckAssignable(TR::Compilation *comp, TR::Node *node)
+{
+    static const bool disable
+        = feGetEnv("TR_DisableIsAssignableFromLowering") != NULL || feGetEnv("TR_DisableIsAssignableFromRCT") != NULL;
+    if (disable || !(comp->target().cpu.isZ() || comp->target().cpu.isARM64()))
+        return false;
+
+    return node->getOpCodeValue() == TR::icall && node->getNumChildren() == 2
+        && node->getSymbolReference()->getReferenceNumber() == TR_checkAssignable;
+}
+
+void J9::RecognizedCallTransformer::lowerCheckAssignable(TR::TreeTop *treetop, TR::Node *node)
+{
+    TR::SymbolReferenceTable *symRefTab = comp()->getSymRefTab();
+    TR::CFG *cfg = comp()->getFlowGraph();
+    cfg->invalidateStructure();
+
+    TR::Node *fromClassNode = node->getFirstChild();
+    TR::Node *toClassNode = node->getSecondChild();
+
+    // Compile-time facts about the classes, which are only available when the arguments are resolved class constants.
+    TR::Node *fromLoadaddr = NULL;
+    TR::Node *toLoadaddr = NULL;
+    TR_OpaqueClassBlock *fromJ9Class = getResolvedClassOfClassNode(fromClassNode, comp(), &fromLoadaddr);
+    TR_OpaqueClassBlock *toJ9Class = getResolvedClassOfClassNode(toClassNode, comp(), &toLoadaddr);
+    const bool toIsInterface = toJ9Class != NULL && TR::Compiler->cls.isInterfaceClass(comp(), toJ9Class);
+    const bool toIsArray = toJ9Class != NULL && TR::Compiler->cls.isClassArray(comp(), toJ9Class);
+    // A known toClass that is neither an interface nor an array can only be satisfied by the superclass test
+    const bool toIsNormalClass = toJ9Class != NULL && !toIsInterface && !toIsArray;
+    const int32_t toClassDepth = toIsNormalClass ? (int32_t)TR::Compiler->cls.classDepthOf(toJ9Class) : -1;
+
+    // If both classes are known and toClass is deeper than fromClass, fromClass cannot be a subclass of toClass.
+    bool fastFail = false;
+    if (toIsNormalClass && fromJ9Class != NULL && !TR::Compiler->cls.isInterfaceClass(comp(), fromJ9Class))
+        fastFail = toClassDepth > (int32_t)TR::Compiler->cls.classDepthOf(fromJ9Class);
+
+    logprintf(trace(), comp()->log(),
+        "isAssignableFrom call n%dn: toClass %s, fromClass %s, toIsInterface=%d toIsArray=%d toDepth=%d fastFail=%d\n",
+        node->getGlobalIndex(), toJ9Class != NULL ? "known" : "unknown", fromJ9Class != NULL ? "known" : "unknown",
+        toIsInterface, toIsArray, toClassDepth, fastFail);
+
+    // The call node is the helper call only from here on. Retarget it so that this pass and the code generator emit
+    // just the call instead of expanding it again.
+    TR::SymbolReference *helperSymRef = symRefTab->findOrCreateRuntimeHelper(TR_checkAssignableHelper);
+
+    // toClass is known to be an array: the helper handles everything, so there is nothing to expand.
+    if (toIsArray) {
+        node->setSymbolReference(helperSymRef);
+        return;
+    }
+
+    // The answer is known to be false. The class arguments are loads of immutable fields, so they can be dropped.
+    if (fastFail) {
+        prepareToReplaceNode(node);
+        TR::Node::recreate(node, TR::iconst);
+        node->setInt(0);
+        return;
+    }
+
+    // Classes that are not known are saved to temps, since the blocks created below cannot share nodes. The temps
+    // are not collected: they hold J9Class pointers, not objects.
+    auto spillClass = [&](TR::Node *classNode) -> TR::SymbolReference * {
+        TR::SymbolReference *temp = symRefTab->createTemporary(comp()->getMethodSymbol(), TR::Address);
+        temp->getSymbol()->setNotCollected();
+        treetop->insertBefore(TR::TreeTop::create(comp(), TR::Node::createStore(temp, classNode)));
+        return temp;
+    };
+    TR::SymbolReference *fromTemp = fromLoadaddr == NULL ? spillClass(fromClassNode) : NULL;
+    TR::SymbolReference *toTemp = toLoadaddr == NULL ? spillClass(toClassNode) : NULL;
+
+    // Every use gets a new node: a copy of the class's loadaddr if it is known, or a load of its temp.
+    auto classNodeFor = [&](TR::Node *loadaddr, TR::SymbolReference *temp) -> TR::Node * {
+        if (loadaddr == NULL)
+            return TR::Node::createLoad(node, temp);
+        TR::Node *copy = TR::Node::copy(loadaddr);
+        copy->setReferenceCount(0);
+        return copy;
+    };
+    auto fromNode = [&]() { return classNodeFor(fromLoadaddr, fromTemp); };
+    auto toNode = [&]() { return classNodeFor(toLoadaddr, toTemp); };
+
+    // The call node becomes a load of the result, which is true unless a test proves otherwise or the helper says so.
+    // This is where the result of the call would have gone, so nothing after the call changes.
+    TR::SymbolReference *resultSymRef = symRefTab->createTemporary(comp()->getMethodSymbol(), TR::Int32);
+    prepareToReplaceNode(node);
+    TR::Node::recreate(node, TR::iload);
+    node->setSymbolReference(resultSymRef);
+    treetop->insertBefore(TR::TreeTop::create(comp(), TR::Node::createStore(resultSymRef, TR::Node::iconst(1))));
+
+    // Every path ends up in mergeBlock, which starts with the original tree and so has several predecessors. It is
+    // not an extension of the block before it, so commoning across the split is fixed up.
+    TR::Block *callBlock = treetop->getEnclosingBlock();
+    TR::Block *mergeBlock
+        = callBlock->split(treetop, cfg, true /* fixUpCommoning */, true /* copyExceptionSuccessors */);
+
+    // Creates an empty block laid out right after `after`, inheriting its coldness and frequency
+    auto newBlockAfter = [&](TR::Block *after) -> TR::Block * {
+        TR::Block *block = TR::Block::createEmptyBlock(node, comp(), after->getFrequency(), after);
+        block->inheritBlockInfo(after);
+        cfg->addNode(block);
+        after->getExit()->insertTreeTopsAfterMe(block->getEntry(), block->getExit());
+        return block;
+    };
+
+    // The only block that stores false. It is laid out after the whole chain and before mergeBlock, so the end of the
+    // chain falls through into it, and it falls through into mergeBlock.
+    TR::Block *failBlock = newBlockAfter(callBlock);
+    failBlock->getExit()->insertBefore(
+        TR::TreeTop::create(comp(), TR::Node::createStore(resultSymRef, TR::Node::iconst(0))));
+    cfg->addEdge(failBlock, mergeBlock);
+    // split left a fallthrough edge callBlock -> mergeBlock, but callBlock now falls through to the first test. This
+    // must be after the edge above: removing the last predecessor of a block removes the block from the CFG.
+    cfg->removeEdge(callBlock, mergeBlock);
+
+
+
+    // The tests are a chain of blocks, each falling through to the next, so each is an extension of the one before
+    // it. `cur` is the block that the next test goes at the end of.
+    TR::Block *cur = callBlock;
+    auto testAndBranch = [&](TR::Node *ifNode, TR::Block *target) {
+        cur->getExit()->insertBefore(TR::TreeTop::create(comp(), ifNode));
+        TR::Block *next = newBlockAfter(cur);
+        next->setIsExtensionOfPreviousBlock(true);
+        cfg->addEdge(cur, target);
+        cfg->addEdge(cur, next);
+        cur = next;
+    };
+
+    // Looks for toClass in fromClass's iTable, like the x86 and Z codegens and VM_VMHelpers::inlineCheckCast do. The
+    // walk is exhaustive, so the helper is not needed. Goes at the end of `cur`, which it leaves unusable.
+    //
+    //    if (fromClass->lastITable->interfaceClass == toClass) goto merge     (lastITable is never NULL)
+    //    if (fromClass == toClass) goto merge                                 (not relied on being in the iTable)
+    //    iTable = fromClass->iTable                                           (may be NULL)
+    //  loop:
+    //    if (iTable == NULL) goto fail
+    //    if (iTable->interfaceClass == toClass) goto merge
+    //    iTable = iTable->next; goto loop
+    auto emitInterfaceLookup = [&]() {
+        TR::Node *lastITable = TR::Node::createWithSymRef(TR::aloadi, 1, 1, fromNode(),
+            symRefTab->findOrCreateClassLastITableSymbolRef());
+        TR::Node *lastInterfaceClass = TR::Node::createWithSymRef(TR::aloadi, 1, 1, lastITable,
+            symRefTab->findOrCreateITableInterfaceClassSymbolRef());
+        testAndBranch(TR::Node::createif(TR::ifacmpeq, lastInterfaceClass, toNode(), mergeBlock->getEntry()),
+            mergeBlock);
+        testAndBranch(TR::Node::createif(TR::ifacmpeq, fromNode(), toNode(), mergeBlock->getEntry()), mergeBlock);
+
+        TR::SymbolReference *iTableTemp = symRefTab->createTemporary(comp()->getMethodSymbol(), TR::Address);
+        iTableTemp->getSymbol()->setNotCollected();
+        TR::Node *fromITable
+            = TR::Node::createWithSymRef(TR::aloadi, 1, 1, fromNode(), symRefTab->findOrCreateClassITableSymbolRef());
+        cur->getExit()->insertBefore(TR::TreeTop::create(comp(), TR::Node::createStore(iTableTemp, fromITable)));
+
+        // Loop header, entered by falling through from cur and by the back edge
+        TR::Block *loopHeader = newBlockAfter(cur);
+        cfg->addEdge(cur, loopHeader);
+        loopHeader->getExit()->insertBefore(TR::TreeTop::create(comp(),
+            TR::Node::createif(TR::ifacmpeq, TR::Node::createLoad(iTableTemp), TR::Node::aconst(0),
+                failBlock->getEntry())));
+
+        TR::Block *loopBody = newBlockAfter(loopHeader);
+        loopBody->setIsExtensionOfPreviousBlock(true);
+        cfg->addEdge(loopHeader, failBlock);
+        cfg->addEdge(loopHeader, loopBody);
+        TR::Node *currentInterfaceClass = TR::Node::createWithSymRef(TR::aloadi, 1, 1,
+            TR::Node::createLoad(iTableTemp), symRefTab->findOrCreateITableInterfaceClassSymbolRef());
+        loopBody->getExit()->insertBefore(TR::TreeTop::create(comp(),
+            TR::Node::createif(TR::ifacmpeq, currentInterfaceClass, toNode(), mergeBlock->getEntry())));
+
+        TR::Block *loopNext = newBlockAfter(loopBody);
+        loopNext->setIsExtensionOfPreviousBlock(true);
+        cfg->addEdge(loopBody, mergeBlock);
+        cfg->addEdge(loopBody, loopNext);
+        TR::Node *nextITable = TR::Node::createWithSymRef(TR::aloadi, 1, 1, TR::Node::createLoad(iTableTemp),
+            symRefTab->findOrCreateITableNextSymbolRef());
+        loopNext->getExit()->insertBefore(
+            TR::TreeTop::create(comp(), TR::Node::createStore(iTableTemp, nextITable)));
+        loopNext->getExit()->insertBefore(
+            TR::TreeTop::create(comp(), TR::Node::create(node, TR::Goto, 0, loopHeader->getEntry())));
+        cfg->addEdge(loopNext, loopHeader);
+        cur = NULL;
+    };
+
+    // toClass is a known interface: the lookup is all that is needed.
+    if (toIsInterface) {
+        emitInterfaceLookup();
+        return;
+    }
+
+    // toClass is not known at compile time. A modifier test sends interfaces and arrays to an out-of-line block, which
+    // does the iTable lookup for an interface and otherwise calls the helper. It is the only place the call remains.
+    TR::Block *helperBlock = NULL;
+    if (!toIsNormalClass) {
+        helperBlock = TR::Block::createEmptyBlock(node, comp(), callBlock->getFrequency(), callBlock);
+        helperBlock->setIsCold();
+        helperBlock->setFrequency(UNKNOWN_COLD_BLOCK_COUNT);
+        cfg->addNode(helperBlock);
+        cfg->findLastTreeTop()->insertTreeTopsAfterMe(helperBlock->getEntry(), helperBlock->getExit());
+
+        TR::Block *helperCallBlock = newBlockAfter(helperBlock);
+        TR::Block *ifaceBlock = newBlockAfter(helperCallBlock);
+
+        TR::Node *helperRomClass = TR::Node::createWithSymRef(TR::aloadi, 1, 1, toNode(),
+            symRefTab->findOrCreateClassRomPtrSymbolRef());
+        helperBlock->getExit()->insertBefore(TR::TreeTop::create(comp(),
+            TR::Node::createif(TR::ificmpne, comp()->fej9()->testAreSomeClassModifiersSet(helperRomClass, J9AccInterface),
+                TR::Node::iconst(0), ifaceBlock->getEntry())));
+        cfg->addEdge(helperBlock, ifaceBlock);
+        cfg->addEdge(helperBlock, helperCallBlock);
+
+        TR::Node *helperCall = TR::Node::createWithSymRef(node, TR::icall, 2, helperSymRef);
+        helperCall->setAndIncChild(0, fromNode());
+        helperCall->setAndIncChild(1, toNode());
+        helperCallBlock->getExit()->insertBefore(
+            TR::TreeTop::create(comp(), TR::Node::createStore(resultSymRef, helperCall)));
+        helperCallBlock->getExit()->insertBefore(
+            TR::TreeTop::create(comp(), TR::Node::create(node, TR::Goto, 0, mergeBlock->getEntry())));
+        cfg->addEdge(helperCallBlock, mergeBlock);
+        cfg->copyExceptionSuccessors(callBlock, helperCallBlock);
+
+        TR::Block *chainBlock = cur;
+        cur = ifaceBlock;
+        emitInterfaceLookup();
+        cur = chainBlock;
+
+        // Interfaces and arrays: test (modifiers & (interface | array)) != 0
+        TR::Node *romClass = TR::Node::createWithSymRef(TR::aloadi, 1, 1, toNode(),
+            symRefTab->findOrCreateClassRomPtrSymbolRef());
+        TR::Node *modifiers = comp()->fej9()->testAreSomeClassModifiersSet(romClass, J9AccInterface | J9AccClassArray);
+        testAndBranch(TR::Node::createif(TR::ificmpne, modifiers, TR::Node::iconst(0), helperBlock->getEntry()),
+            helperBlock);
+    }
+
+    // fromClass == toClass. This must be before the depth test, since equal classes have equal depths.
+    testAndBranch(TR::Node::createif(TR::ifacmpeq, fromNode(), toNode(), mergeBlock->getEntry()), mergeBlock);
+
+    // toClass is a normal class, so if fromDepth <= toDepth, fromClass cannot be a subclass of it. Not needed when
+    // toDepth is a constant smaller than the minimum superclass array size: every superclass array has at least that
+    // many slots, so it can be indexed without checking fromDepth, and slots past fromClass's depth never hold
+    // toClass.
+    const bool eliminateSuperclassArraySizeCheck
+        = toIsNormalClass && toClassDepth < comp()->getOptions()->_minimumSuperclassArraySize;
+    auto toDepthNode = [&]() -> TR::Node * {
+        return toIsNormalClass ? TR::Node::iconst(toClassDepth) : comp()->fej9()->loadClassDepth(toNode());
+    };
+    if (!eliminateSuperclassArraySizeCheck) {
+        testAndBranch(TR::Node::createif(TR::ificmple, comp()->fej9()->loadClassDepth(fromNode()), toDepthNode(),
+                          failBlock->getEntry()),
+            failBlock);
+    }
+
+    // fromClass->superclasses[toDepth] == toClass. The element address is superclasses + toDepth *
+    // sizeof(J9Class *), so there is no fixed offset to put in a symref; load through the zero-offset uncollected
+    // address shadow instead.
+    TR::Node *elementOffset = NULL;
+    if (toIsNormalClass) {
+        const int32_t superclassOffset = toClassDepth * TR::Compiler->om.sizeofReferenceAddress();
+        elementOffset = comp()->target().is64Bit() ? TR::Node::lconst((int64_t)superclassOffset)
+                                                   : TR::Node::iconst(superclassOffset);
+    } else if (comp()->target().is64Bit()) {
+        elementOffset = TR::Node::create(TR::lshl, 2, TR::Node::create(TR::i2l, 1, toDepthNode()), TR::Node::iconst(3));
+    } else {
+        elementOffset = TR::Node::create(TR::ishl, 2, toDepthNode(), TR::Node::iconst(2));
+    }
+    TR::Node *superclassElemAddr = TR::Node::create(comp()->target().is64Bit() ? TR::aladd : TR::aiadd, 2,
+        comp()->fej9()->loadClassSuperclassArray(fromNode()), elementOffset);
+    TR::Node *superclassAtDepth = TR::Node::createWithSymRef(TR::aloadi, 1, 1, superclassElemAddr,
+        symRefTab->findOrCreateClassSuperclassElementSymbolRef());
+
+    // This is the last test, so it falls through into failBlock, which is next in the layout
+    cur->getExit()->insertBefore(TR::TreeTop::create(comp(),
+        TR::Node::createif(TR::ifacmpeq, superclassAtDepth, toNode(), mergeBlock->getEntry())));
+    cfg->addEdge(cur, mergeBlock);
+    cfg->addEdge(cur, failBlock);
+}
+
+
 
 static void substituteNode(TR::NodeChecklist &visited, TR::Node *subOld, TR::Node *subNew, TR::Node *node)
 {
@@ -2700,6 +3033,8 @@ bool J9::RecognizedCallTransformer::isInlineable(TR::TreeTop *treetop)
 
     bool isILGenPass = !getLastRun();
     static const bool disableStringIntrinsicBoundChk = (feGetEnv("TR_DisableStringIntrinsicBoundChk") != NULL);
+    if (!isILGenPass && shouldLowerCheckAssignable(comp(), node))
+        return true;
     if (isILGenPass) {
         switch (rm) {
             case TR::sun_misc_Unsafe_getAndAddInt:
@@ -2871,6 +3206,10 @@ void J9::RecognizedCallTransformer::transform(TR::TreeTop *treetop)
     TR::RecognizedMethod rm = node->getSymbol()->castToMethodSymbol()->getMandatoryRecognizedMethod();
 
     bool isILGenPass = !getLastRun();
+    if (!isILGenPass && shouldLowerCheckAssignable(comp(), node)) {
+        lowerCheckAssignable(treetop, node);
+        return;
+    }
     if (isILGenPass) {
         switch (rm) {
             case TR::sun_misc_Unsafe_getAndAddInt:
