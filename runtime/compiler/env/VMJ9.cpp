@@ -968,6 +968,10 @@ UDATA TR_J9VMBase::getObjectHeaderSizeInBytes() { return TR::Compiler->om.object
 
 UDATA TR_J9VMBase::getOffsetOfSuperclassesInClassObject() { return offsetof(J9Class, superclasses); }
 
+UDATA TR_J9VMBase::getOffsetOfITableFromClassField() { return offsetof(J9Class, iTable); }
+
+UDATA TR_J9VMBase::getOffsetOfNextFromITableField() { return offsetof(J9ITable, next); }
+
 UDATA TR_J9VMBase::getOffsetOfBackfillOffsetField() { return offsetof(J9Class, backfillOffset); }
 
 UDATA TR_J9VMBase::getOffsetOfContiguousArraySizeField() { return TR::Compiler->om.offsetOfContiguousArraySizeField(); }

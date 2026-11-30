@@ -1226,6 +1226,60 @@ TR::SymbolReference *J9::SymbolReferenceTable::findOrCreateClassSuperclassElemen
     return element(isClassSuperclassElementSymbol);
 }
 
+TR::SymbolReference *J9::SymbolReferenceTable::findOrCreateClassLastITableSymbolRef()
+{
+    if (!element(isClassLastITableSymbol)) {
+        TR_J9VMBase *fej9 = (TR_J9VMBase *)(fe());
+        // Native J9ITable* value (not a heap reference), so it must be an uncollected address.
+        TR::Symbol *sym = TR::Symbol::createShadow(trHeapMemory(), TR::Address);
+        sym->setNotCollected();
+        element(isClassLastITableSymbol)
+            = new (trHeapMemory()) TR::SymbolReference(self(), isClassLastITableSymbol, sym);
+        element(isClassLastITableSymbol)->setOffset(fej9->getOffsetOfLastITableFromClassField());
+    }
+    return element(isClassLastITableSymbol);
+}
+
+TR::SymbolReference *J9::SymbolReferenceTable::findOrCreateITableInterfaceClassSymbolRef()
+{
+    if (!element(isITableInterfaceClassSymbol)) {
+        TR_J9VMBase *fej9 = (TR_J9VMBase *)(fe());
+        // Native J9Class* value (not a heap reference), so it must be an uncollected address.
+        TR::Symbol *sym = TR::Symbol::createShadow(trHeapMemory(), TR::Address);
+        sym->setNotCollected();
+        element(isITableInterfaceClassSymbol)
+            = new (trHeapMemory()) TR::SymbolReference(self(), isITableInterfaceClassSymbol, sym);
+        element(isITableInterfaceClassSymbol)->setOffset(fej9->getOffsetOfInterfaceClassFromITableField());
+    }
+    return element(isITableInterfaceClassSymbol);
+}
+
+TR::SymbolReference *J9::SymbolReferenceTable::findOrCreateClassITableSymbolRef()
+{
+    if (!element(isClassITableSymbol)) {
+        TR_J9VMBase *fej9 = (TR_J9VMBase *)(fe());
+        // Native J9ITable* value (not a heap reference), so it must be an uncollected address. May be NULL.
+        TR::Symbol *sym = TR::Symbol::createShadow(trHeapMemory(), TR::Address);
+        sym->setNotCollected();
+        element(isClassITableSymbol) = new (trHeapMemory()) TR::SymbolReference(self(), isClassITableSymbol, sym);
+        element(isClassITableSymbol)->setOffset(fej9->getOffsetOfITableFromClassField());
+    }
+    return element(isClassITableSymbol);
+}
+
+TR::SymbolReference *J9::SymbolReferenceTable::findOrCreateITableNextSymbolRef()
+{
+    if (!element(isITableNextSymbol)) {
+        TR_J9VMBase *fej9 = (TR_J9VMBase *)(fe());
+        // Native J9ITable* value (not a heap reference), so it must be an uncollected address. NULL ends the list.
+        TR::Symbol *sym = TR::Symbol::createShadow(trHeapMemory(), TR::Address);
+        sym->setNotCollected();
+        element(isITableNextSymbol) = new (trHeapMemory()) TR::SymbolReference(self(), isITableNextSymbol, sym);
+        element(isITableNextSymbol)->setOffset(fej9->getOffsetOfNextFromITableField());
+    }
+    return element(isITableNextSymbol);
+}
+
 TR::SymbolReference *J9::SymbolReferenceTable::findOrCreateArrayComponentTypeAsPrimitiveSymbolRef()
 {
     if (!element(componentClassAsPrimitiveSymbol)) {

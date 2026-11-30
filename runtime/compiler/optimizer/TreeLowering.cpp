@@ -1642,9 +1642,12 @@ static void addFastpathGlRegDeps(TR::Node * const branchNode, TR::Node * const t
  *
  * @param classNode is the class argument of the isAssignableFrom call
  * @param comp is the current compilation
+ * @param loadaddrOut if not NULL, set to the `loadaddr` node when the class is known, so that it can be duplicated to
+ * rematerialize the J9Class in another block
  * @return the J9Class, or NULL if it is not known at compile time
  */
-static TR_OpaqueClassBlock *getResolvedClassOfClassNode(TR::Node *classNode, TR::Compilation *comp)
+static TR_OpaqueClassBlock *getResolvedClassOfClassNode(TR::Node *classNode, TR::Compilation *comp,
+    TR::Node **loadaddrOut = NULL)
 {
     TR::SymbolReferenceTable *symRefTab = comp->getSymRefTab();
     TR::Node *classRef = NULL;
@@ -1669,7 +1672,12 @@ static TR_OpaqueClassBlock *getResolvedClassOfClassNode(TR::Node *classNode, TR:
         return NULL;
 
     TR::StaticSymbol *classSym = symRef->getSymbol()->getStaticSymbol();
-    return (classSym != NULL) ? (TR_OpaqueClassBlock *)classSym->getStaticAddress() : NULL;
+    if (classSym == NULL)
+        return NULL;
+
+    if (loadaddrOut != NULL)
+        *loadaddrOut = classRef;
+    return (TR_OpaqueClassBlock *)classSym->getStaticAddress();
 }
 
 class IsAssignableFromTransformer : public TR::TreeLowering::Transformer {
@@ -1771,7 +1779,8 @@ public:
 
         // Compile-time facts about the classes, mirroring J9::Z::TreeEvaluator::inlineCheckAssignableFromEvaluator.
         // They are only available when the class arguments are resolved class constants.
-        TR_OpaqueClassBlock *toJ9Class = getResolvedClassOfClassNode(toClassNode, comp);
+        TR::Node *toClassLoadaddr = NULL;
+        TR_OpaqueClassBlock *toJ9Class = getResolvedClassOfClassNode(toClassNode, comp, &toClassLoadaddr);
         TR_OpaqueClassBlock *fromJ9Class = getResolvedClassOfClassNode(fromClassNode, comp);
         const bool toIsInterface = toJ9Class != NULL && TR::Compiler->cls.isInterfaceClass(comp, toJ9Class);
         const bool toIsArray = toJ9Class != NULL && TR::Compiler->cls.isClassArray(comp, toJ9Class);
@@ -1909,15 +1918,207 @@ public:
             callBlock = splitForFastpath(callBlock, callBlock->getExit(), cachedFailBlock);
         }
 
-        // toClass is known to be an interface or an array, so the equality and superclass tests do not apply: go
-        // straight to the helper (which handles fromClass == toClass). This block inherited both the helperCallBlock
-        // and targetBlock successor edges, but it only goes to helperCallBlock now.
-        if (toIsInterface || toIsArray) {
+        // Interface lookup, shared by the known-interface case (emitted directly in the fast-path chain) and the
+        // unknown-toClass case (emitted in a separate block that is branched to when toClass is an interface). It looks
+        // for toClass in fromClass's iTable, like the x86 and Z codegens and VM_VMHelpers::inlineCheckCast do. The
+        // helper is not needed, since the walk is exhaustive:
+        //
+        //    if (fromClass->lastITable->interfaceClass == toClass) goto target     (lastITable is never NULL)
+        //    if (fromClass == toClass) goto target                                 (not relied on being in the iTable)
+        //    iTable = fromClass->iTable                                            (may be NULL)
+        //  loop:
+        //    if (iTable == NULL) goto fail                                         (loop header)
+        //    if (iTable->interfaceClass == toClass) goto target                    (loop body)
+        //    iTable = iTable->next; goto loop                                      (loop next)
+        //
+        // The current iTable is a stack temp, so the loop needs no register of its own. The loop blocks are not part of
+        // the chain's extended block, so they must not reference its nodes: the loop header has its own entry GlRegDeps
+        // (the same registers as targetBlock's), every branch in the loop passes them through, and toClass is
+        // rematerialized (from its loadaddr, or from a temp). The result is already true, and carried in the result
+        // register.
+        //
+        // Creates an empty block laid out after `after`, whose entry GlRegDeps are copies of targetBlock's. Every branch
+        // to such a block, and every branch out of it, must carry those same registers. `entryDeps` is set to the
+        // entry GlRegDeps (NULL if targetBlock has none).
+        auto createTargetShapedBlock = [&](TR::Block *after, TR::Node *&entryDeps) -> TR::Block * {
+            TR::Block *block = TR::Block::createEmptyBlock(node, comp, after->getFrequency(), after);
+            block->inheritBlockInfo(after);
+            cfg->addNode(block);
+            after->getExit()->insertTreeTopsAfterMe(block->getEntry(), block->getExit());
+
+            entryDeps = NULL;
+            TR::Node *targetEntryNode = targetBlock->getEntry()->getNode();
+            if (targetEntryNode->getNumChildren() > 0) {
+                TR::Node *targetEntryGlRegDeps = targetEntryNode->getFirstChild();
+                entryDeps = TR::Node::create(TR::GlRegDeps, targetEntryGlRegDeps->getNumChildren());
+                for (int32_t i = 0; i < targetEntryGlRegDeps->getNumChildren(); ++i) {
+                    TR::Node *regLoad = TR::Node::copy(targetEntryGlRegDeps->getChild(i));
+                    regLoad->setReferenceCount(0);
+                    entryDeps->setAndIncChild(i, regLoad);
+                }
+                block->getEntry()->getNode()->addChildren(&entryDeps, 1);
+            }
+            return block;
+        };
+
+        // Add exit GlRegDeps to a branch out of a target-shaped block, passing its entry values straight through. These
+        // are commoned, not copied.
+        auto passEntryGlRegDeps = [&](TR::Node *branchNode, TR::Node *entryDeps) {
+            if (entryDeps == NULL)
+                return;
+            TR::Node *exitGlRegDeps = TR::Node::create(TR::GlRegDeps, entryDeps->getNumChildren());
+            for (int32_t i = 0; i < entryDeps->getNumChildren(); ++i)
+                exitGlRegDeps->setAndIncChild(i, entryDeps->getChild(i));
+            branchNode->addChildren(&exitGlRegDeps, 1);
+        };
+
+        // Emit the lookup starting at the end of `tail`. `inChain` is true when `tail` is part of the fast-path chain,
+        // where branches use the chain's GlRegDeps, and false when it is a target-shaped block with entry GlRegDeps
+        // `tailEntryDeps`. `fromNode` and `toNode` are valid in `tail`. `toLoopLoadaddr` is the loadaddr of toClass if
+        // it is known, otherwise toClass is reloaded in the loop from `toTemp`.
+        auto emitInterfaceLookup = [&](TR::Block *tail, bool inChain, TR::Node *tailEntryDeps, TR::Node *fromNode,
+                                       TR::Node *toNode, TR::Node *toLoopLoadaddr, TR::SymbolReference *toTemp) {
+            TR::SymbolReferenceTable *symRefTab = comp->getSymRefTab();
+
+            // Must be created before the chain is split further: it is laid out after the current callBlock
+            TR::Block *iTableFailBlock = getFailBlock();
+            auto addTailDeps = [&](TR::Node *branchNode) {
+                if (inChain)
+                    addResultTrueBranchGlRegDeps(branchNode);
+                else
+                    passEntryGlRegDeps(branchNode, tailEntryDeps);
+            };
+
+            // Fast hit: fromClass->lastITable->interfaceClass == toClass
+            TR::Node *lastITable = TR::Node::createWithSymRef(TR::aloadi, 1, 1, fromNode,
+                symRefTab->findOrCreateClassLastITableSymbolRef());
+            TR::Node *lastInterfaceClass = TR::Node::createWithSymRef(TR::aloadi, 1, 1, lastITable,
+                symRefTab->findOrCreateITableInterfaceClassSymbolRef());
+            auto *ifLastITableHitNode
+                = TR::Node::createif(TR::ifacmpeq, lastInterfaceClass, toNode, targetBlock->getEntry());
+            addTailDeps(ifLastITableHitNode);
+            tail->getExit()->insertBefore(TR::TreeTop::create(comp, ifLastITableHitNode));
+            tail = splitForFastpath(tail, tail->getExit(), targetBlock);
+
+            // fromClass == toClass
+            auto *ifEqualNode = TR::Node::createif(TR::ifacmpeq, fromNode, toNode, targetBlock->getEntry());
+            addTailDeps(ifEqualNode);
+            tail->getExit()->insertBefore(TR::TreeTop::create(comp, ifEqualNode));
+            tail = splitForFastpath(tail, tail->getExit(), targetBlock);
+
+            // Walk fromClass->iTable
+            TR::Node *loopEntryDeps = NULL;
+            TR::Block *loopBlock = createTargetShapedBlock(tail, loopEntryDeps);
+
+            TR::SymbolReference *iTableTemp = symRefTab->createTemporary(comp->getMethodSymbol(), TR::Address);
+            iTableTemp->getSymbol()->setNotCollected();
+
+            TR::Node *fromITable
+                = TR::Node::createWithSymRef(TR::aloadi, 1, 1, fromNode, symRefTab->findOrCreateClassITableSymbolRef());
+            tail->getExit()->insertBefore(TR::TreeTop::create(comp, TR::Node::createStore(iTableTemp, fromITable)));
+            auto * const gotoLoopNode = TR::Node::create(node, TR::Goto, 0, loopBlock->getEntry());
+            addTailDeps(gotoLoopNode);
+            tail->getExit()->insertBefore(TR::TreeTop::create(comp, gotoLoopNode));
+            // The tail inherited the successors of the block it was split from, which only apply when it is in the chain
+            cfg->removeEdge(tail, helperCallBlock);
+            cfg->removeEdge(tail, targetBlock);
+            cfg->addEdge(tail, loopBlock);
+
+            auto *ifEndOfListNode = TR::Node::createif(TR::ifacmpeq, TR::Node::createLoad(iTableTemp),
+                TR::Node::aconst(0), iTableFailBlock->getEntry());
+            passEntryGlRegDeps(ifEndOfListNode, loopEntryDeps);
+            loopBlock->append(TR::TreeTop::create(comp, ifEndOfListNode));
+            TR::Block *loopBody = splitForFastpath(loopBlock, loopBlock->getExit(), iTableFailBlock);
+
+            TR::Node *currentInterfaceClass = TR::Node::createWithSymRef(TR::aloadi, 1, 1,
+                TR::Node::createLoad(iTableTemp), symRefTab->findOrCreateITableInterfaceClassSymbolRef());
+            TR::Node *loopToClass = NULL;
+            if (toLoopLoadaddr != NULL) {
+                loopToClass = TR::Node::copy(toLoopLoadaddr);
+                loopToClass->setReferenceCount(0);
+            } else {
+                loopToClass = TR::Node::createLoad(toTemp);
+            }
+            auto *ifFoundNode
+                = TR::Node::createif(TR::ifacmpeq, currentInterfaceClass, loopToClass, targetBlock->getEntry());
+            passEntryGlRegDeps(ifFoundNode, loopEntryDeps);
+            loopBody->append(TR::TreeTop::create(comp, ifFoundNode));
+            TR::Block *loopNext = splitForFastpath(loopBody, loopBody->getExit(), targetBlock);
+
+            TR::Node *nextITable = TR::Node::createWithSymRef(TR::aloadi, 1, 1, TR::Node::createLoad(iTableTemp),
+                symRefTab->findOrCreateITableNextSymbolRef());
+            loopNext->append(TR::TreeTop::create(comp, TR::Node::createStore(iTableTemp, nextITable)));
+            auto * const gotoLoopHeaderNode = TR::Node::create(node, TR::Goto, 0, loopBlock->getEntry());
+            passEntryGlRegDeps(gotoLoopHeaderNode, loopEntryDeps);
+            loopNext->append(TR::TreeTop::create(comp, gotoLoopHeaderNode));
+            cfg->addEdge(loopNext, loopBlock);
+        };
+
+        // toClass is a known interface: the lookup is all that is needed, in the chain.
+        if (toIsInterface) {
+            emitInterfaceLookup(callBlock, true, NULL, fromClassNode, toClassNode, toClassLoadaddr, NULL);
+            return;
+        }
+
+        // toClass is known to be an array, so the equality and superclass tests do not apply: go straight to the
+        // helper (which handles fromClass == toClass). This block inherited both the helperCallBlock and targetBlock
+        // successor edges, but it only goes to helperCallBlock now.
+        if (toIsArray) {
             auto * const gotoHelperNode = TR::Node::create(node, TR::Goto, 0, helperCallBlock->getEntry());
             copyBranchGlRegDepsAndSubstitute(gotoHelperNode, helperEntryGlRegDeps, NULL);
             callBlock->getExit()->insertBefore(TR::TreeTop::create(comp, gotoHelperNode));
             cfg->removeEdge(callBlock, targetBlock);
             return;
+        }
+
+        // toClass is not known at compile time. The modifier test below sends interfaces and arrays to helperCallBlock,
+        // so make that out-of-line block dispatch: if toClass is an interface, do the lookup, otherwise (an array) call
+        // the helper as before. The block cannot reference nodes of the chain, but the call's operands (valid in
+        // helperCallBlock) are spilled to temps for the lookup blocks. Spilling there rather than in the chain keeps
+        // the fast path free of the stores.
+        if (!toIsNormalClass) {
+            TR::SymbolReferenceTable *symRefTab = comp->getSymRefTab();
+
+            // Must exist before blocks are laid out after helperCallBlock
+            getFailBlock();
+
+            TR::Node *helperFromNode = node->getFirstChild();
+            TR::Node *helperToNode = node->getSecondChild();
+            TR::SymbolReference *fromTemp = symRefTab->createTemporary(comp->getMethodSymbol(), TR::Address);
+            fromTemp->getSymbol()->setNotCollected();
+            TR::SymbolReference *toTemp = symRefTab->createTemporary(comp->getMethodSymbol(), TR::Address);
+            toTemp->getSymbol()->setNotCollected();
+
+            TR::Node *ifaceEntryDeps = NULL;
+            TR::Block *ifaceBlock = createTargetShapedBlock(helperCallBlock, ifaceEntryDeps);
+
+            // Trees are inserted before the helper call (tt). The result register is set to true for the lookup path,
+            // since helperCallBlock's own value is only produced by the call.
+            auto insertBeforeCall = [&](TR::Node *n) { tt->insertBefore(TR::TreeTop::create(comp, n)); };
+            insertBeforeCall(TR::Node::createStore(fromTemp, helperFromNode));
+            insertBeforeCall(TR::Node::createStore(toTemp, helperToNode));
+
+            TR::Node *resultTrueDep = NULL;
+            if (resultInReg && targetExitGlRegDeps != NULL) {
+                TR::Node *trueConst = TR::Node::iconst(1);
+                TR::Node *resultStore = TR::Node::create(TR::iRegStore, 1, trueConst);
+                resultStore->setGlobalRegisterNumber(resultRegNum);
+                insertBeforeCall(resultStore);
+                resultTrueDep = TR::Node::create(TR::PassThrough, 1, trueConst);
+                resultTrueDep->setGlobalRegisterNumber(resultRegNum);
+            }
+
+            TR::Node *helperRomClass = TR::Node::createWithSymRef(TR::aloadi, 1, 1, helperToNode,
+                symRefTab->findOrCreateClassRomPtrSymbolRef());
+            auto *ifInterfaceNode = TR::Node::createif(TR::ificmpne,
+                comp->fej9()->testAreSomeClassModifiersSet(helperRomClass, J9AccInterface), TR::Node::iconst(0),
+                ifaceBlock->getEntry());
+            copyBranchGlRegDepsAndSubstitute(ifInterfaceNode, targetExitGlRegDeps, resultTrueDep);
+            insertBeforeCall(ifInterfaceNode);
+            splitForFastpath(helperCallBlock, tt, ifaceBlock);
+
+            emitInterfaceLookup(ifaceBlock, false, ifaceEntryDeps, TR::Node::createLoad(fromTemp),
+                TR::Node::createLoad(toTemp), NULL, toTemp);
         }
 
         // 2. Modifier Flags Check on toClass:

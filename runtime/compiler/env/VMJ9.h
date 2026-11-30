@@ -796,6 +796,8 @@ public:
     virtual bool compiledAsDLTBefore(TR_ResolvedMethod *);
     virtual uintptr_t getObjectHeaderSizeInBytes();
     uintptr_t getOffsetOfSuperclassesInClassObject();
+    uintptr_t getOffsetOfITableFromClassField();
+    uintptr_t getOffsetOfNextFromITableField();
     uintptr_t getOffsetOfBackfillOffsetField();
 
     static TR_OpaqueClassBlock *staticGetBaseComponentClass(TR_OpaqueClassBlock *clazz, int32_t &numDims);

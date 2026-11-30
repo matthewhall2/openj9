@@ -273,6 +273,10 @@ public:
     TR::SymbolReference *findOrCreateCastClassCacheSymbolSymbolRef();
     TR::SymbolReference *findOrCreateClassSuperclassesSymbolRef();
     TR::SymbolReference *findOrCreateClassSuperclassElementSymbolRef();
+    TR::SymbolReference *findOrCreateClassLastITableSymbolRef();
+    TR::SymbolReference *findOrCreateITableInterfaceClassSymbolRef();
+    TR::SymbolReference *findOrCreateClassITableSymbolRef();
+    TR::SymbolReference *findOrCreateITableNextSymbolRef();
     TR::SymbolReference *findOrCreateArrayComponentTypeAsPrimitiveSymbolRef();
     TR::SymbolReference *findOrCreateMethodTypeCheckSymbolRef(TR::ResolvedMethodSymbol *owningMethodSymbol);
     TR::SymbolReference *findOrCreateIncompatibleReceiverSymbolRef(TR::ResolvedMethodSymbol *owningMethodSymbol);
