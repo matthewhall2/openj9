@@ -1575,8 +1575,10 @@ void IsIdentityObjectTransformer::lower(TR::Node * const node, TR::TreeTop * con
  * The exit GlRegDeps of the isolated helper call block describe the registers the merge block expects. For a register
  * that merely flows through the helper block, they hold a RegLoad, which is only valid on the helper path (it reads
  * the register as it was at helper block entry). On a fast-path edge nothing defines that RegLoad, so the register
- * would be left uninitialized. For those registers, use a PassThrough of the value that the call block itself holds
- * in the same register (taken from `callBlockExitGlRegDeps`) instead.
+ * would be left uninitialized (a fresh virtual register is forced into the physical register, which may have been
+ * clobbered since the start of the extended block). For those registers, use what the call block itself holds in the
+ * same register (taken from `callBlockExitGlRegDeps`) instead: a copy of its PassThrough, or its RegLoad (which comes
+ * from the extended block's entry GlRegDeps, so it is defined, and must be commoned).
  *
  * @param branchNode is the branch node the GlRegDeps will be added to
  * @param targetExitGlRegDeps is the exit GlRegDeps of the helper call block (what the merge block expects)
@@ -1605,7 +1607,7 @@ static void addFastpathGlRegDeps(TR::Node * const branchNode, TR::Node * const t
         if (child->getOpCode().isLoadReg() && callBlockExitGlRegDeps != NULL) {
             for (int32_t j = 0; j < callBlockExitGlRegDeps->getNumChildren(); ++j) {
                 TR::Node *candidate = callBlockExitGlRegDeps->getChild(j);
-                if (candidate->getOpCodeValue() == TR::PassThrough
+                if ((candidate->getOpCodeValue() == TR::PassThrough || candidate->getOpCode().isLoadReg())
                     && candidate->getLowGlobalRegisterNumber() == child->getLowGlobalRegisterNumber()
                     && candidate->getHighGlobalRegisterNumber() == child->getHighGlobalRegisterNumber()) {
                     source = candidate;
