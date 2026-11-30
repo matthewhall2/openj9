@@ -1952,19 +1952,27 @@ public:
         // The depth is the low 16 bits of classDepthAndFlags (a UDATA). Load the full-width field and mask it; this is
         // endian-independent, unlike a narrow load which would need an offset of classDepthAndFlags + 6 on 64-bit
         // big-endian.
-        // The check is always done, even when toDepth is a constant smaller than the minimum superclass array size
-        // (where it would not be needed for safety). The depth load is from the same cache line as the superclasses
-        // pointer, and a failing check avoids loading from the separately allocated superclass array.
-        TR::Node *fromDepth = comp->fej9()->testAreSomeClassDepthAndFlagsSet(fromClassNode, J9AccClassDepthMask);
-        TR::Node *toDepth = toIsNormalClass
-            ? TR::Node::iconst(toClassDepth)
-            : comp->fej9()->testAreSomeClassDepthAndFlagsSet(toClassNode, J9AccClassDepthMask);
+        // Not needed when toDepth is a compile-time constant smaller than the minimum superclass array size, as in the
+        // Z codegen (eliminateSuperClassArraySizeCheck). Every superclass array has at least that many slots, so it can
+        // be indexed by toDepth without checking fromDepth, and slots past fromClass's depth never hold toClass.
+        const bool eliminateSuperclassArraySizeCheck
+            = toIsNormalClass && toClassDepth < comp->getOptions()->_minimumSuperclassArraySize;
 
-        TR::Block *depthFailBlock = getFailBlock();
-        auto *ifDepthFailNode = TR::Node::createif(TR::ificmple, fromDepth, toDepth, depthFailBlock->getEntry());
-        addResultTrueBranchGlRegDeps(ifDepthFailNode);
-        callBlock->getExit()->insertBefore(TR::TreeTop::create(comp, ifDepthFailNode));
-        callBlock = splitForFastpath(callBlock, callBlock->getExit(), depthFailBlock);
+        // The depth nodes are only created when the check is emitted, since creating them references fromClassNode and
+        // toClassNode.
+        TR::Node *toDepth = NULL;
+        if (!eliminateSuperclassArraySizeCheck) {
+            TR::Node *fromDepth = comp->fej9()->testAreSomeClassDepthAndFlagsSet(fromClassNode, J9AccClassDepthMask);
+            toDepth = toIsNormalClass
+                ? TR::Node::iconst(toClassDepth)
+                : comp->fej9()->testAreSomeClassDepthAndFlagsSet(toClassNode, J9AccClassDepthMask);
+
+            TR::Block *depthFailBlock = getFailBlock();
+            auto *ifDepthFailNode = TR::Node::createif(TR::ificmple, fromDepth, toDepth, depthFailBlock->getEntry());
+            addResultTrueBranchGlRegDeps(ifDepthFailNode);
+            callBlock->getExit()->insertBefore(TR::TreeTop::create(comp, ifDepthFailNode));
+            callBlock = splitForFastpath(callBlock, callBlock->getExit(), depthFailBlock);
+        }
 
         // 5. Superclass Array Check (guaranteed fromDepth > toDepth and toClass is a normal class)
         TR::Node *superclassesArray = comp->fej9()->loadClassSuperclassArray(fromClassNode);
