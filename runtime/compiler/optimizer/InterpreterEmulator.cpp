@@ -1960,8 +1960,8 @@ bool InterpreterEmulator::shouldIterateWithState()
 
 bool InterpreterEmulator::findAndCreateCallsitesFromBytecodes(bool wasPeekingSuccessfull, bool withState)
 {
-    static const bool enableMore = feGetEnv("TR_moreInterpreterEmulator") != NULL;
-    if (enableMore) {
+    static const bool disableMore = feGetEnv("TR_disableMoreInterpreterEmulator") != NULL;
+    if (!disableMore) {
         // ignore withState and determine on our own whether to use state
         withState = shouldIterateWithState();
     }
@@ -2811,7 +2811,13 @@ void InterpreterEmulator::markSuccessorsUnreachable(const TR::CFGEdgeList &edges
     auto end = edges.end();
     for (auto it = edges.begin(); it != end; it++) {
         TR::CFGEdge *edge = *it;
-        if (_outEdgesStillReachable.count(edge) == 0)
+        // The edge may already be known to be unreachable. markSweepCFG() marks
+        // every incoming and outgoing edge of each block that it finds to be
+        // unreachable, and some of those incoming edges can come from blocks that
+        // were already known to be unreachable. When the main loop later reaches
+        // any of these blocks, some or all of its outgoing edges are already marked
+        // and already accounted for in _blockRc, and therefore, should be skipped.
+        if (_outEdgesStillReachable.count(edge) == 0 && !isEdgeUnreachable(edge))
             markEdgeUnreachable(edge);
     }
 }
@@ -2825,7 +2831,7 @@ void InterpreterEmulator::markEdgeUnreachable(TR::CFGEdge *edge)
         dest->getEntry()->getNode()->getByteCodeIndex());
 
     bool newlyAdded = _unreachableEdges.insert(edge).second;
-    TR_ASSERT_FATAL(newlyAdded, ".."); // TODO: message
+    TR_ASSERT_FATAL(newlyAdded, "edge %d -> %d already unreachable", src->getNumber(), dest->getNumber());
 
     uint32_t &rc = _blockRc[dest];
     TR_ASSERT_FATAL(rc != 0, "dest block %d already unreachable", dest->getNumber());
