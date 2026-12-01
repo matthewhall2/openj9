@@ -381,6 +381,34 @@ void J9::RecognizedCallTransformer::lowerCheckAssignable(TR::TreeTop *treetop, T
             helperBlock);
     }
 
+    // Proof of concept: a single-slot per-site cache of the last fromClass that was found to be a subclass of a known
+    // toClass. The slot is a site data cell, which the code generator keeps in the compiled body (Z only for now). A
+    // hit goes straight to mergeBlock, which already holds the "true" result. The slot is only written when the
+    // superclass test succeeds, by cacheStoreBlock.
+    //
+    // The slot holds a J9Class pointer, so the Z code generator registers it for class unloading: when the class in it
+    // is unloaded, it is overwritten with -1, which no class matches.
+    static const bool enableSiteCache = feGetEnv("TR_EnableIsAssignableFromSiteCache") != NULL;
+    TR::SymbolReference *siteCacheSymRef = NULL;
+    TR::Block *cacheStoreBlock = NULL;
+    if (enableSiteCache && toIsNormalClass && comp()->target().cpu.isZ()) {
+        siteCacheSymRef = symRefTab->createSiteDataCellSymbolRef(TR::Address);
+
+        // Laid out out of line, like helperBlock, so that the chain's last test can still fall through into failBlock
+        cacheStoreBlock = TR::Block::createEmptyBlock(node, comp(), callBlock->getFrequency(), callBlock);
+        cfg->addNode(cacheStoreBlock);
+        cfg->findLastTreeTop()->insertTreeTopsAfterMe(cacheStoreBlock->getEntry(), cacheStoreBlock->getExit());
+        cacheStoreBlock->getExit()->insertBefore(
+            TR::TreeTop::create(comp(), TR::Node::createStore(siteCacheSymRef, fromNode())));
+        cacheStoreBlock->getExit()->insertBefore(
+            TR::TreeTop::create(comp(), TR::Node::create(node, TR::Goto, 0, mergeBlock->getEntry())));
+        cfg->addEdge(cacheStoreBlock, mergeBlock);
+
+        testAndBranch(TR::Node::createif(TR::ifacmpeq, TR::Node::createLoad(node, siteCacheSymRef), fromNode(),
+                          mergeBlock->getEntry()),
+            mergeBlock);
+    }
+
     // fromClass == toClass. This must be before the depth test, since equal classes have equal depths.
     testAndBranch(TR::Node::createif(TR::ifacmpeq, fromNode(), toNode(), mergeBlock->getEntry()), mergeBlock);
 
@@ -417,10 +445,12 @@ void J9::RecognizedCallTransformer::lowerCheckAssignable(TR::TreeTop *treetop, T
     TR::Node *superclassAtDepth = TR::Node::createWithSymRef(TR::aloadi, 1, 1, superclassElemAddr,
         symRefTab->findOrCreateClassSuperclassElementSymbolRef());
 
-    // This is the last test, so it falls through into failBlock, which is next in the layout
+    // This is the last test, so it falls through into failBlock, which is next in the layout. A success goes through
+    // cacheStoreBlock when the site cache is on, so that the slot is updated.
+    TR::Block *successBlock = cacheStoreBlock != NULL ? cacheStoreBlock : mergeBlock;
     cur->getExit()->insertBefore(TR::TreeTop::create(comp(),
-        TR::Node::createif(TR::ifacmpeq, superclassAtDepth, toNode(), mergeBlock->getEntry())));
-    cfg->addEdge(cur, mergeBlock);
+        TR::Node::createif(TR::ifacmpeq, superclassAtDepth, toNode(), successBlock->getEntry())));
+    cfg->addEdge(cur, successBlock);
     cfg->addEdge(cur, failBlock);
 }
 
