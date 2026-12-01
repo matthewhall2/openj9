@@ -2811,7 +2811,7 @@ void InterpreterEmulator::markSuccessorsUnreachable(const TR::CFGEdgeList &edges
     auto end = edges.end();
     for (auto it = edges.begin(); it != end; it++) {
         TR::CFGEdge *edge = *it;
-        if (_outEdgesStillReachable.count(edge) == 0)
+        if (_outEdgesStillReachable.count(edge) == 0 && !isEdgeUnreachable(edge))
             markEdgeUnreachable(edge);
     }
 }
